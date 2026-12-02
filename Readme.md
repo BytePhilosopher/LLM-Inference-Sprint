@@ -26,12 +26,13 @@ If either condition fails, the score is 0. The grades are Pass at 5×, Good at 1
 | `data/` | Competition data: `workload.jsonl` (300 requests), `test.csv` (200 questions), `dev.csv` (50 labelled questions) |
 | `results/` | Output of the v1 run: `results.csv`, `submission.csv`, server logs for every experiment, `bench.py`, `baseline_server.py` |
 | `results (1)/` | Output of the v2 run, same layout |
+| `results (2)/` | Output of the v4 run (23.1×, submitted), plus the notebook that produced it |
 
 ## How to run
 
 1. On Kaggle, open the solution notebook and set **Accelerator → GPU T4 ×2** and **Internet → On**.
 2. Attach the dataset `natnaelyohanes/llm-inference-sprint-2026-data` (or the competition data).
-3. Click **Save Version → Save & Run All**. The run takes about 2–2.5 hours with `QUICK = True` (the default), or about 5 hours with every rung. It writes `submission.csv` and prints a
+3. Click **Save Version → Save & Run All**. The run takes about 1.5–2 hours with `QUICK = True` (the default), or about 5 hours with every rung. It writes `submission.csv` and prints a
    `SUBMISSION METRICS tok_s=… ttft_p99_s=…` line.
 
 The notebook installs `vllm==0.34.0`. The version is pinned because newer releases may drop support for the T4
@@ -55,6 +56,7 @@ the numbers say it helped.
 | 2.6b | CPU-side overhead flags re-tested on the 2-GPU layout |
 | 2.6c | Shortest-prefill-first scheduling (router-set priority) on tp2, dp2 and 2 replicas; budget re-check |
 | 2.6d | Prefill-tile patch to vLLM's Triton attention (`BLOCK_M` 32 / 64 on the prefill path) |
+| 2.6e | Attention kernel launch tuned on the T4 by `tune_attn.py` (decode split-KV path, then the mixed path) |
 | 2.7 | Final config: repeated runs, per-request-kind breakdown, throughput-vs-latency sweep |
 
 The checks a config must pass to be adopted:
@@ -118,7 +120,46 @@ These are first-run numbers from `results (1)/results.csv`.
   prefix. The 32 requests that arrive at t=0 carry ~3.6k uncached tokens. Under first-come-first-served, about half
   of them wait for nearly all of that.
 
-### v3 + v4: this notebook, not yet measured
+### v3 + v4: submitted, 23.1× (692.4 tok/s, p99 TTFT 1.093 s)
+
+These are first-run numbers from `results (2)/results.csv`. The notebook that produced them is saved as
+`results (2)/solution_v4_submitted_23x.ipynb`.
+
+| Config | tok/s | p99 TTFT (s) | GSM8K-train acc (fp16 = 0.677) |
+|---|---|---|---|
+| vLLM default (1 GPU, fp16) | 360.3 | 2.28 | 0.677 |
+| AWQ int4 / GPTQ int4 | 409.1 / 416.0 | 2.43 / 2.47 | 0.647 / 0.610 (rejected) |
+| GPTQ int8 | 398.7 | 2.49 | 0.680 (adopted) |
+| int8, tp2 / dp2 | 644.9 / 679.2 | 1.50 / 1.47 | 0.683 / 0.690 |
+| Shortest-prefill-first (tp2 / dp2 / replicas2) | 647.6 / 673.0 / 674.5 | 1.53 / 1.68 / 1.62 | – |
+| int8, dp2, prefill `BLOCK_M=32` | 697.1 | 1.23 | 0.693 |
+| int8, dp2, prefill `BLOCK_M=64` | 199.3 | 7.38 | – |
+| **Submitted:** int8, dp2, `BLOCK_M=32` | **692.4** | **1.093** | – |
+
+- **GPTQ-int8 held quality and made every config faster.** Measured on GSM8K, its accuracy matched fp16, while
+  both int4 models lost 3–7 points.
+- **The prefill-tile patch gained +2.6% tok/s and −0.23 s of TTFT.** `BLOCK_M=64` at Triton's default launch
+  parameters was 3.5× slower.
+- **Shortest-prefill-first did not help.** p99 TTFT went up on every layout.
+
+### v5: this notebook, not yet measured
+
+- **Where the time goes.** In the v4 sweep, each extra sequence adds ~2 ms to a decode step per GPU. That cost
+  tracks attention work per GPU (sequences × KV heads), in every layout. One sequence's KV per step is ~46 MB,
+  ~0.15 ms of T4 bandwidth, so decode attention runs ~10× below the hardware.
+- **Why.** vLLM 0.34 hand-tunes this kernel's launch (tile, `num_warps`, `num_stages`, split-KV segments) only
+  for AMD RDNA GPUs. On NVIDIA every launch uses Triton's defaults.
+- **What v5 does.** It extends the kernel patch so every launch knob of both paths can be set by environment
+  variable. Then `tune_attn.py` times 81 decode and 54 mixed configurations of vLLM's own kernel on the T4, with
+  this workload's shapes, and rejects any whose output differs from the stock kernel. Rung **2.6e** applies the
+  winners, each kept only if the full benchmark agrees.
+- **How it was checked here.** The tuner harness ran against a PyTorch reference with an injected bug, which its
+  correctness check caught. The patched vLLM wrapper ran with its two kernels stubbed, and every launch parameter,
+  grid and scratch-buffer view came out as intended. The real speed-up only shows on the T4.
+- **`QUICK`.** Now also skips the int4 models, shortest-prefill-first and `BLOCK_M=64`. Run All takes
+  ~1.5–2 h.
+
+### Earlier changes (v3, v4)
 
 - **2.6d, a prefill-tile patch to vLLM.** With 6 query heads per KV head, the stock Triton kernel puts only 2
   query tokens in each program on the prefill/mixed path, so each program re-reads the ~1.5k-token cached
