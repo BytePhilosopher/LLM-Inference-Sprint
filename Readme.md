@@ -25,12 +25,13 @@ If either condition fails, the score is 0. The grades are Pass at 5×, Good at 1
 | `llm-inference-sprint-2026-solution.ipynb` | My solution: the optimization ladder, the submission and the scaling memo |
 | `data/` | Competition data: `workload.jsonl` (300 requests), `test.csv` (200 questions), `dev.csv` (50 labelled questions) |
 | `results/` | Output of the v1 run: `results.csv`, `submission.csv`, server logs for every experiment, `bench.py`, `baseline_server.py` |
+| `results (1)/` | Output of the v2 run, same layout |
 
 ## How to run
 
 1. On Kaggle, open the solution notebook and set **Accelerator → GPU T4 ×2** and **Internet → On**.
 2. Attach the dataset `natnaelyohanes/llm-inference-sprint-2026-data` (or the competition data).
-3. Click **Save Version → Save & Run All**. The run takes about 4 hours. It writes `submission.csv` and prints a
+3. Click **Save Version → Save & Run All**. The run takes about 2–2.5 hours with `QUICK = True` (the default), or about 5 hours with every rung. It writes `submission.csv` and prints a
    `SUBMISSION METRICS tok_s=… ttft_p99_s=…` line.
 
 The notebook installs `vllm==0.34.0`. The version is pinned because newer releases may drop support for the T4
@@ -52,14 +53,16 @@ the numbers say it helped.
 | 2.5 | Speculative decoding (ngram, 0.5B draft model) at 32 and 1 in flight |
 | 2.6 | Two GPUs: tensor parallel, data parallel, two replicas behind a router; budget re-check |
 | 2.6b | CPU-side overhead flags re-tested on the 2-GPU layout |
+| 2.6c | Shortest-prefill-first scheduling (router-set priority) on tp2, dp2 and 2 replicas; budget re-check |
+| 2.6d | Prefill-tile patch to vLLM's Triton attention (`BLOCK_M` 32 / 64 on the prefill path) |
 | 2.7 | Final config: repeated runs, per-request-kind breakdown, throughput-vs-latency sweep |
 
 The checks a config must pass to be adopted:
 
 - **Latency:** p99 TTFT ≤ 1.2 s. This keeps a margin under the 1.5 s limit, because the hosts re-run the notebook.
 - **Quality:** DEV accuracy ≥ baseline − 0.04.
-- **Quantization:** quantized configs also need DEV accuracy ≥ baseline − 0.02, and must give the same answer as
-  the fp16 server on ≥ 97% of the 200 test questions.
+- **Quantization:** quantized configs also need DEV accuracy ≥ baseline − 0.02, and GSM8K-train accuracy within
+  1.5 points of the fp16 server (300 questions).
 - **Speed:** a change must beat the current best by more than 2% tok/s to count as a win (run-to-run noise).
 
 The notebook ends with an **incident drill** (diagnosing a TTFT regression) and a **memo** on serving a 70B model
@@ -87,21 +90,53 @@ These are first-run numbers from `results/results.csv`. Run 2 is the same server
 1. **A selection bug.** No config passed the TTFT check on its first, cold run. Among failing configs, `adopt()`
    kept the one with the lowest TTFT, and that was ngram speculation at roughly half the throughput. Every 2-GPU
    config was then measured with ngram on, so plain 2-GPU serving was never tried.
-2. **Cold measurements.** Every config's warm second run was ~20% faster, with about half the p99 TTFT. The
-   harness's 2-request warm-up runs one request at a time, so it doesn't compile the batched kernel shapes. On
-   2 GPUs it caches the system prompt on only one engine.
+2. **A tight TTFT tail.** Every config's second pass was ~20% faster, with about half the p99 TTFT. v2 showed why
+   (see below).
 
-### v2: this notebook, not yet measured
+### v2: scored 0 (588.8 tok/s, p99 TTFT 1.502 s)
 
-- **Warm-up.** Each server gets 96 requests before measurement: the shared system prompt with DEV questions as the
-  user message. No workload request is sent, so none of the measured prompts is cached in advance.
-- **Selection.** Configs are ranked by tok/s, and one that fails quality is never adopted.
-- **Experiments.** An int8 KV-cache step and a step that re-tests overhead flags on 2 GPUs.
-- **One mode.** The ladder/submit split is removed.
+These are first-run numbers from `results (1)/results.csv`.
 
-Replaying the new selection logic on the v1 measurements ends at **2 GPUs without speculation**. Scaling the
-measured 1→2 GPU gain onto plain vLLM's warm 444 tok/s gives **~740 tok/s (~25×)**. That is an estimate, not a
-measurement; the real number comes from the next Run All.
+| Config | tok/s | tok/s (run 2) | p99 TTFT (s) | DEV acc |
+|---|---|---|---|---|
+| vLLM default (1 GPU) | 350.8 | 419.8 | 2.44 | 0.48 |
+| GPTQ int4 | 406.1 | 500.7 | 2.47 | 0.52 (test agreement 0.52) |
+| GPTQ int8 | 387.1 | 479.7 | 2.54 | 0.52 (test agreement 0.83) |
+| INT8 KV cache | 348.5 | 415.0 | 2.44 | 0.42 |
+| 2 GPUs, tensor parallel (tp2) | 588.0 | 695.1 | 1.33 | 0.48 |
+| 2 GPUs, data parallel (dp2) | 565.8 | 607.0 | 1.32 | 0.46 |
+| tp2 + budget / overhead flags | 584–590 | ~690 | 1.47–1.50 | 0.48 |
+| **Submitted:** tp2 | **588.8** | – | **1.502** | – |
+
+- **The fix worked.** Without speculation, two GPUs reached **19.6×**.
+- **The TTFT tail missed by 0.002 s**, and the submission cell made one attempt with no fallback.
+- **Quantization was rejected.** Every quantized config agreed with the fp16 answers on at most 83% of the test
+  questions, far below the 97% bar.
+- **The warm-up did not change first-run TTFT** (2.24 → 2.44 s on one GPU), so the tail is not kernel warm-up. It
+  is the prefill of the workload's own user turns. On a T4, vLLM's only usable attention kernel (Triton;
+  FlashAttention and FlashInfer reject sm75) costs ~0.5 ms per prefilled token against the 1.4k-token cached
+  prefix. The 32 requests that arrive at t=0 carry ~3.6k uncached tokens. Under first-come-first-served, about half
+  of them wait for nearly all of that.
+
+### v3 + v4: this notebook, not yet measured
+
+- **2.6d, a prefill-tile patch to vLLM.** With 6 query heads per KV head, the stock Triton kernel puts only 2
+  query tokens in each program on the prefill/mixed path, so each program re-reads the ~1.5k-token cached
+  context. The notebook patches the installed vLLM to use `BLOCK_M=32` or `64` (5 or 10 tokens per program) on
+  that path only, switched on per rung with `VLLM_PREFILL_BLOCK_M`. Pure decode is untouched. This targets the
+  ~18% throughput gap between first and warm passes, and the TTFT tail. Before shipping, the patch was applied to
+  the real v0.34.0 source and compiled, and the kernel's block-to-sequence mapping was simulated on 3,000 random
+  mixed batches with exact coverage.
+- **Quantization judged on accuracy, not agreement.** 300 GSM8K *train* questions (public, disjoint from the test
+  set). A quantized config must stay within 1.5 points of fp16, with DEV ≥ baseline − 0.02.
+- **`QUICK = True`.** Skips rungs that lost in both earlier full runs. Run All takes ~2–2.5 h.
+- **2.6c, shortest-prefill-first scheduling.** The router in front of vLLM sets each request's `priority` from its
+  uncached prompt size, and vLLM runs `--scheduling-policy priority`. The ~25 short requests in a burst get their
+  first token in the first step, and only the few long context requests (200–530 tokens) wait. It is the same
+  work in a different order, so tok/s should stay at ~590 while p99 TTFT drops.
+- **Submission safety net.** Each candidate is measured on a fresh server and accepted only at p99 TTFT ≤ 1.35 s,
+  leaving margin for the hosts' re-run. Otherwise the fastest attempt under 1.5 s is kept. The last-resort
+  candidate is the v1 configuration (373 tok/s), which passed at 1.27–1.29 s in two sessions.
 
 ## What I learned
 
